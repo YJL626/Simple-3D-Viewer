@@ -273,6 +273,59 @@ p {
   color: var(--muted);
 }
 
+.submesh-bones {
+  margin-top: 0.75rem;
+  padding-top: 0.65rem;
+  border-top: 1px solid rgba(31, 42, 46, 0.1);
+}
+
+.submesh-bones__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 0.78rem;
+  color: var(--muted);
+  margin-bottom: 0.4rem;
+}
+
+.submesh-bones__hint {
+  font-variant-numeric: tabular-nums;
+}
+
+.submesh-bones__list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  max-height: 180px;
+  overflow-y: auto;
+  padding: 0.45rem 0.6rem;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.55);
+  border: 1px dashed rgba(31, 42, 46, 0.18);
+  font-size: 0.78rem;
+}
+
+.submesh-bones__row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+}
+
+.submesh-bones__name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink);
+}
+
+.submesh-bones__count {
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+  color: var(--accent-alt);
+}
+
 .custom-props {
   display: grid;
   gap: 0.6rem;

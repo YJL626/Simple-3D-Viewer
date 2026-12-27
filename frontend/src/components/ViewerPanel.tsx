@@ -12,6 +12,7 @@ type ViewerPanelProps = {
   perfStats: PerformanceStats;
   formatNumber: Intl.NumberFormat;
   model: ModelState | null;
+  hidePlaceholder?: boolean;
   fitSignal: number;
   onPerfUpdate: (stats: PerformanceStats) => void;
   onReframe: () => void;
@@ -25,6 +26,7 @@ export function ViewerPanel({
   perfStats,
   formatNumber,
   model,
+  hidePlaceholder,
   fitSignal,
   onPerfUpdate,
   onReframe,
@@ -62,6 +64,7 @@ export function ViewerPanel({
       <div className="scene-frame">
         <SceneCanvas
           model={model}
+          hidePlaceholder={hidePlaceholder}
           controls={controls}
           fitSignal={fitSignal}
           onPerfUpdate={onPerfUpdate}

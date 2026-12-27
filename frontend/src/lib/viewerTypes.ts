@@ -4,11 +4,21 @@ export type Language = "zh" | "en";
 export type ViewerMode = "orbit" | "presentation" | "stage";
 export type LightPreset = "none" | "threePoint" | "front" | "rim" | "top";
 
+export type SubmeshBoneInfo = {
+  id: string;
+  name: string;
+  usedBones: number;
+  skeletonBones: number;
+  isSkinned: boolean;
+};
+
 export type ModelStats = {
   triangles: number;
   vertices: number;
   meshes: number;
   materials: number;
+  totalBones: number;
+  submeshBones: SubmeshBoneInfo[];
   size: { x: number; y: number; z: number };
 };
 

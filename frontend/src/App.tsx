@@ -1,6 +1,6 @@
 
 import { Leva, useControls } from "leva";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
 import { DRACOLoader } from "three/examples/jsm/loaders/DRACOLoader.js";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
@@ -23,6 +23,7 @@ import type {
   NamedCustomData,
   PerformanceHint,
   PerformanceStats,
+  SubmeshBoneInfo,
   ViewerMode,
 } from "./lib/viewerTypes";
 import "./App.css";
@@ -115,13 +116,90 @@ function prepareMeshMaterial(mesh: THREE.Mesh) {
   });
 }
 
+type SkinAttribute = THREE.BufferAttribute | THREE.InterleavedBufferAttribute;
+
+function getAttrComponent(attr: SkinAttribute, vertexIndex: number, component: number): number {
+  if (component === 0) return attr.getX(vertexIndex);
+  if (component === 1) return attr.getY(vertexIndex);
+  if (component === 2) return attr.getZ(vertexIndex);
+  return attr.getW(vertexIndex);
+}
+
+function collectUsedBonesForPair(
+  skinIndex: SkinAttribute,
+  skinWeight: SkinAttribute,
+  geometry: THREE.BufferGeometry,
+  used: Set<number>,
+  start?: number,
+  count?: number
+) {
+  const components = Math.min(skinIndex.itemSize, skinWeight.itemSize, 4);
+  const recordVertex = (vertexIndex: number) => {
+    if (vertexIndex < 0 || vertexIndex >= skinIndex.count || vertexIndex >= skinWeight.count) {
+      return;
+    }
+    for (let c = 0; c < components; c += 1) {
+      if (getAttrComponent(skinWeight, vertexIndex, c) > 1e-6) {
+        used.add(Math.round(getAttrComponent(skinIndex, vertexIndex, c)));
+      }
+    }
+  };
+
+  if (start !== undefined && count !== undefined) {
+    if (geometry.index) {
+      const end = Math.min(start + count, geometry.index.count);
+      for (let i = start; i < end; i += 1) {
+        recordVertex(geometry.index.getX(i));
+      }
+    } else {
+      const end = Math.min(start + count, skinIndex.count);
+      for (let v = start; v < end; v += 1) {
+        recordVertex(v);
+      }
+    }
+    return;
+  }
+
+  for (let v = 0; v < skinIndex.count; v += 1) {
+    recordVertex(v);
+  }
+}
+
+function countUsedBonesInRange(
+  geometry: THREE.BufferGeometry | undefined,
+  start?: number,
+  count?: number
+): number {
+  if (!geometry) return 0;
+  const used = new Set<number>();
+  const pairs: [string, string][] = [
+    ["skinIndex", "skinWeight"],
+    ["skinIndex_1", "skinWeight_1"],
+  ];
+
+  for (const [idxName, weightName] of pairs) {
+    const skinIndex = geometry.getAttribute(idxName);
+    const skinWeight = geometry.getAttribute(weightName);
+    if (skinIndex && skinWeight) {
+      collectUsedBonesForPair(skinIndex, skinWeight, geometry, used, start, count);
+    }
+  }
+
+  return used.size;
+}
+
 function getModelStats(object: THREE.Object3D): ModelState["stats"] {
   let triangles = 0;
   let vertices = 0;
   let meshes = 0;
   let materials = 0;
+  const uniqueBones = new Set<string>();
+  const submeshBones: SubmeshBoneInfo[] = [];
 
   object.traverse((child) => {
+    if ((child as THREE.Bone).isBone) {
+      uniqueBones.add(child.uuid);
+    }
     if ((child as THREE.Mesh).isMesh) {
       meshes += 1;
       const mesh = child as THREE.Mesh;
@@ -143,6 +221,36 @@ function getModelStats(object: THREE.Object3D): ModelState["stats"] {
       } else if (material) {
         materials += 1;
       }
+
+      const isSkinned = Boolean((mesh as THREE.SkinnedMesh).isSkinnedMesh);
+      const skeleton = isSkinned ? (mesh as THREE.SkinnedMesh).skeleton : undefined;
+      const skeletonBones = skeleton?.bones.length ?? 0;
+      if (skeleton?.bones) {
+        skeleton.bones.forEach((bone) => {
+          if (bone) uniqueBones.add(bone.uuid);
+        });
+      }
+
+      const baseName = mesh.name || `Submesh #${meshes}`;
+      if (geometry && geometry.groups.length > 1) {
+        geometry.groups.forEach((group, groupIndex) => {
+          submeshBones.push({
+            id: `${mesh.uuid}:${groupIndex}`,
+            name: `${baseName} [${groupIndex}]`,
+            usedBones: isSkinned ? countUsedBonesInRange(geometry, group.start, group.count) : 0,
+            skeletonBones,
+            isSkinned,
+          });
+        });
+      } else {
+        submeshBones.push({
+          id: mesh.uuid,
+          name: baseName,
+          usedBones: isSkinned ? countUsedBonesInRange(geometry) : 0,
+          skeletonBones,
+          isSkinned,
+        });
+      }
     }
   });
 
@@ -155,6 +263,8 @@ function getModelStats(object: THREE.Object3D): ModelState["stats"] {
     vertices,
     meshes,
     materials,
+    totalBones: uniqueBones.size,
+    submeshBones,
     size: { x: size.x, y: size.y, z: size.z },
   };
 }
@@ -277,6 +387,7 @@ function collectGltfCustomSections(gltf: GLTF) {
 function App() {
   const [model, setModel] = useState<ModelState | null>(null);
   const [loading, setLoading] = useState(false);
+  const [checkingStartup, setCheckingStartup] = useState(true);
   const [dragging, setDragging] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [perfStats, setPerfStats] = useState<PerformanceStats>({
@@ -402,6 +513,76 @@ function App() {
     return loader;
   }, []);
 
+  const modelRef = useRef<ModelState | null>(null);
+  modelRef.current = model;
+  const startupLoadedRef = useRef(false);
+
+  const loadObjectByExtension = useCallback(
+    async (
+      url: string,
+      extension: string,
+      manager: THREE.LoadingManager,
+      getArrayBuffer: () => Promise<ArrayBuffer>
+    ) => {
+      let loadedObject: THREE.Object3D;
+      let animations: THREE.AnimationClip[] = [];
+      let customProperties: CustomPropertySection[] = [];
+
+      if (extension === "glb" || extension === "gltf") {
+        const loader = new GLTFLoader(manager);
+        loader.setDRACOLoader(dracoLoader);
+        const gltf = await loadAsync(loader, url);
+        loadedObject = gltf.scene;
+        animations = gltf.animations ?? [];
+        customProperties = collectGltfCustomSections(gltf);
+      } else if (extension === "obj") {
+        const loader = new OBJLoader(manager);
+        loadedObject = await loadAsync(loader, url);
+      } else if (extension === "ply") {
+        const loader = new PLYLoader(manager);
+        const geometry = await loadAsync(loader, url);
+        geometry.computeVertexNormals();
+        const material = new THREE.MeshStandardMaterial({
+          color: "#c7d0d9",
+          roughness: 0.5,
+          metalness: 0.1,
+          vertexColors: Boolean(geometry.getAttribute("color")),
+        });
+        loadedObject = new THREE.Mesh(geometry, material);
+      } else if (extension === "stl") {
+        const loader = new STLLoader(manager);
+        const geometry = await loadAsync(loader, url);
+        geometry.computeVertexNormals();
+        const material = new THREE.MeshStandardMaterial({ color: "#c7d0d9", roughness: 0.55, metalness: 0.05 });
+        loadedObject = new THREE.Mesh(geometry, material);
+      } else if (extension === "drc") {
+        const geometry = await loadAsync(dracoLoader, url);
+        geometry.computeVertexNormals();
+        const material = new THREE.MeshStandardMaterial({ color: "#c7d0d9", roughness: 0.55, metalness: 0.05 });
+        loadedObject = new THREE.Mesh(geometry, material);
+      } else if (extension === "usd" || extension === "usdz") {
+        const loader = new USDZLoader();
+        const data = await getArrayBuffer();
+        loadedObject = loader.parse(data);
+      } else {
+        throw new Error("unsupported");
+      }
+
+      loadedObject.traverse((child) => {
+        if ((child as THREE.Mesh).isMesh) {
+          const mesh = child as THREE.Mesh;
+          mesh.castShadow = true;
+          mesh.receiveShadow = true;
+          prepareMeshMaterial(mesh);
+          mesh.updateMorphTargets?.();
+        }
+      });
+
+      return { loadedObject, animations, customProperties };
+    },
+    [dracoLoader]
+  );
+
   const loadFiles = useCallback(
     async (files: File[], source: ModelState["source"]) => {
       if (!files.length) return;
@@ -415,13 +596,18 @@ function App() {
       setLoading(true);
       setError(null);
 
+      const cache = new Map<string, string>();
+      const revokeAll = () => {
+        cache.forEach((url) => URL.revokeObjectURL(url));
+        cache.clear();
+      };
+
       try {
-        if (model) {
-          disposeObject(model.object);
+        if (modelRef.current) {
+          disposeObject(modelRef.current.object);
         }
 
         const extension = getExtension(mainFile.name);
-        const cache = new Map<string, string>();
         const manager = new THREE.LoadingManager();
 
         const getUrl = (file: File) => {
@@ -431,11 +617,6 @@ function App() {
           return cache.get(file.name)!;
         };
 
-        const revokeAll = () => {
-          cache.forEach((url) => URL.revokeObjectURL(url));
-          cache.clear();
-        };
-
         manager.setURLModifier((url) => {
           const clean = decodeURIComponent(url.split("?")[0]);
           const filename = clean.split("/").pop() ?? clean;
@@ -443,63 +624,13 @@ function App() {
           return match ? getUrl(match) : url;
         });
 
-        let loadedObject: THREE.Object3D;
-        let animations: THREE.AnimationClip[] = [];
-        let customProperties: CustomPropertySection[] = [];
-        if (extension === "glb" || extension === "gltf") {
-          const loader = new GLTFLoader(manager);
-          loader.setDRACOLoader(dracoLoader);
-          const gltf = await loadAsync(loader, getUrl(mainFile));
-          loadedObject = gltf.scene;
-          animations = gltf.animations ?? [];
-          customProperties = collectGltfCustomSections(gltf);
-          revokeAll();
-        } else if (extension === "obj") {
-          const loader = new OBJLoader(manager);
-          loadedObject = await loadAsync(loader, getUrl(mainFile));
-          revokeAll();
-        } else if (extension === "ply") {
-          const loader = new PLYLoader(manager);
-          const geometry = await loadAsync(loader, getUrl(mainFile));
-          geometry.computeVertexNormals();
-          const material = new THREE.MeshStandardMaterial({
-            color: "#c7d0d9",
-            roughness: 0.5,
-            metalness: 0.1,
-            vertexColors: Boolean(geometry.getAttribute("color")),
-          });
-          loadedObject = new THREE.Mesh(geometry, material);
-          revokeAll();
-        } else if (extension === "stl") {
-          const loader = new STLLoader(manager);
-          const geometry = await loadAsync(loader, getUrl(mainFile));
-          geometry.computeVertexNormals();
-          const material = new THREE.MeshStandardMaterial({ color: "#c7d0d9", roughness: 0.55, metalness: 0.05 });
-          loadedObject = new THREE.Mesh(geometry, material);
-          revokeAll();
-        } else if (extension === "drc") {
-          const geometry = await loadAsync(dracoLoader, getUrl(mainFile));
-          geometry.computeVertexNormals();
-          const material = new THREE.MeshStandardMaterial({ color: "#c7d0d9", roughness: 0.55, metalness: 0.05 });
-          loadedObject = new THREE.Mesh(geometry, material);
-          revokeAll();
-        } else if (extension === "usd" || extension === "usdz") {
-          const loader = new USDZLoader();
-          const data = await mainFile.arrayBuffer();
-          loadedObject = loader.parse(data);
-        } else {
-          throw new Error("unsupported");
-        }
-
-        loadedObject.traverse((child) => {
-          if ((child as THREE.Mesh).isMesh) {
-            const mesh = child as THREE.Mesh;
-            mesh.castShadow = true;
-            mesh.receiveShadow = true;
-            prepareMeshMaterial(mesh);
-            mesh.updateMorphTargets?.();
-          }
-        });
+        const { loadedObject, animations, customProperties } = await loadObjectByExtension(
+          getUrl(mainFile),
+          extension,
+          manager,
+          () => mainFile.arrayBuffer()
+        );
+        revokeAll();
 
         const stats = getModelStats(loadedObject);
         setModel({
@@ -513,14 +644,110 @@ function App() {
         });
         setFitSignal((prev) => prev + 1);
       } catch (err) {
+        revokeAll();
         setError(copy.errorLoad);
         console.error(err);
       } finally {
         setLoading(false);
       }
     },
-    [copy.errorLoad, copy.errorUnsupported, dracoLoader, model]
+    [copy.errorLoad, copy.errorUnsupported, loadObjectByExtension]
   );
+
+  const loadModelFromUrl = useCallback(
+    async (url: string, filename: string, source: ModelState["source"]) => {
+      const extension = getExtension(filename);
+      if (!SUPPORTED_FORMATS.includes(extension)) {
+        setError(copy.errorUnsupported);
+        return;
+      }
+
+      setLoading(true);
+      setError(null);
+
+      try {
+        if (modelRef.current) {
+          disposeObject(modelRef.current.object);
+        }
+
+        const manager = new THREE.LoadingManager();
+        const { loadedObject, animations, customProperties } = await loadObjectByExtension(
+          url,
+          extension,
+          manager,
+          async () => {
+            const response = await fetch(url);
+            if (!response.ok) {
+              throw new Error(`HTTP ${response.status}`);
+            }
+            return response.arrayBuffer();
+          }
+        );
+
+        const stats = getModelStats(loadedObject);
+        setModel({
+          object: loadedObject,
+          animations,
+          name: filename,
+          format: extension,
+          stats,
+          customProperties,
+          source,
+        });
+        setFitSignal((prev) => prev + 1);
+      } catch (err) {
+        setError(copy.errorLoad);
+        console.error(err);
+      } finally {
+        setLoading(false);
+      }
+    },
+    [copy.errorLoad, copy.errorUnsupported, loadObjectByExtension]
+  );
+
+  useEffect(() => {
+    if (startupLoadedRef.current) return;
+    startupLoadedRef.current = true;
+
+    const loadStartupModel = async () => {
+      try {
+        type WailsAppWindow = Window & {
+          go?: {
+            main?: {
+              App?: {
+                GetStartupModel?: () => Promise<{ name: string; path: string; url: string } | null>;
+              };
+            };
+          };
+        };
+
+        const getStartupModel = (window as WailsAppWindow).go?.main?.App?.GetStartupModel;
+        if (typeof getStartupModel === "function") {
+          try {
+            const startup = await getStartupModel();
+            if (startup?.url && startup?.name) {
+              await loadModelFromUrl(startup.url, startup.name, "local");
+              return;
+            }
+          } catch (err) {
+            console.error("Failed to query startup model:", err);
+          }
+        }
+
+        const params = new URLSearchParams(window.location.search);
+        const queryModel = params.get("model");
+        if (queryModel) {
+          const clean = decodeURIComponent(queryModel.split("?")[0]);
+          const name = clean.split("/").pop() || clean;
+          await loadModelFromUrl(queryModel, name, "local");
+        }
+      } finally {
+        setCheckingStartup(false);
+      }
+    };
+
+    void loadStartupModel();
+  }, [loadModelFromUrl]);
   const handleInput = async (event: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(event.target.files ?? []);
     event.target.value = "";
@@ -670,6 +897,7 @@ function App() {
         perfStats={perfStats}
         formatNumber={formatNumber}
         model={model}
+        hidePlaceholder={checkingStartup || loading}
         fitSignal={fitSignal}
         onPerfUpdate={setPerfStats}
         onReframe={handleReframe}
