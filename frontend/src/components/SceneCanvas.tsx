@@ -58,6 +58,7 @@ type GpuTimer =
 
 type SceneCanvasProps = {
   model: ModelState | null;
+  hidePlaceholder?: boolean;
   controls: ControlsState;
   fitSignal: number;
   onPerfUpdate: (stats: PerformanceStats) => void;
@@ -404,6 +405,7 @@ function Placeholder() {
 
 export function SceneCanvas({
   model,
+  hidePlaceholder = false,
   controls,
   fitSignal,
   onPerfUpdate,
@@ -418,7 +420,7 @@ export function SceneCanvas({
       playing={controls.animationPlay}
       speed={controls.animationSpeed}
     />
-  ) : (
+  ) : hidePlaceholder ? null : (
     <Placeholder />
   );
 

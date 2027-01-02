@@ -409,10 +409,52 @@ export function SidePanel({
             </strong>
           </div>
           <div>
+            <span>{copy.totalBones}</span>
+            <strong>
+              {model ? formatNumber.format(model.stats.totalBones) : "--"}
+            </strong>
+          </div>
+          <div>
             <span>{copy.size}</span>
             <strong>{modelSizeLabel}</strong>
           </div>
         </div>
+        {model && model.stats.submeshBones.length > 0 && (
+          <div className="submesh-bones">
+            <div className="submesh-bones__header">
+              <span>{copy.submeshBones}</span>
+              <span className="submesh-bones__hint" title={copy.submeshBonesHint}>
+                {model.stats.submeshBones.length}
+              </span>
+            </div>
+            <div className="submesh-bones__list">
+              {model.stats.submeshBones.map((item) => {
+                const showSkeletonTotal =
+                  item.isSkinned &&
+                  item.skeletonBones > 0 &&
+                  item.usedBones !== item.skeletonBones;
+                const countLabel = item.isSkinned
+                  ? showSkeletonTotal
+                    ? `${formatNumber.format(item.usedBones)} / ${formatNumber.format(item.skeletonBones)}`
+                    : formatNumber.format(item.usedBones)
+                  : "0";
+                return (
+                  <div key={item.id} className="submesh-bones__row">
+                    <span className="submesh-bones__name" title={item.name}>
+                      {item.name}
+                    </span>
+                    <strong
+                      className="submesh-bones__count"
+                      title={showSkeletonTotal ? copy.submeshBonesHint : undefined}
+                    >
+                      {countLabel}
+                    </strong>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
         <div className={`performance-hint ${performanceHint.level}`}>
           {performanceHint.message}
         </div>
